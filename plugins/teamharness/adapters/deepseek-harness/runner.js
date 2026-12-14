@@ -198,6 +198,7 @@ async function run(ctx, config, io, bridge) {
     // native answerer while retaining the existing sandbox configuration.
     if (approvalMode) setApprovalPolicy(agent.session, 'ask')
 
+    let sourceCommit = Promise.resolve()
     const sourceKey = process.env.TEAMHARNESS_MATRIX_SOURCE_KEY
     if (identity && sourceKey) {
       const source = (await rpc('matrix.native.get', { event_key: sourceKey })).input
@@ -210,17 +211,58 @@ async function run(ctx, config, io, bridge) {
           body.sender !== process.env.TEAMHARNESS_MATRIX_SENDER) throw new Error('Unmatched Matrix source')
       const native = userMessage(JSON.stringify({ room_id: source.room_id, event_id: source.event_id, ...body }), messageId('agentteams-source-v1:' + source.event_id, 1),
         { kind: 'plugin:agentteams.matrix-source' })
-      const existing = agent.session.snapshotEvents().find(event => event.type === 'user/message' && event.data.id === native.id)
+      const events = agent.session.snapshotEvents()
+      const existing = events.find(event => event.type === 'user/message' && event.data.id === native.id)
       if (existing && JSON.stringify(existing.data.content) !== JSON.stringify(native.content)) throw new Error('Different native Matrix source')
-      if (!existing) agent.session.append([['user/message', native, { surfaceOp: 'append' }]])
-      const row = existing || agent.session.snapshotEvents().at(-1)
-      await checkpointInput(agent.session, row, {
-        id: native.id, eventId: source.event_id, roomId: source.room_id, workspace: process.env.HOME,
-        flush: async session => {
-          await sessions.flush(session)
-          await commitMatrixSource(session, row, ctx.get('sessionPersistence'), sourceKey, source, rpc)
-        },
-      })
+      const pending = [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
+        .find(message => message.id === native.id)
+      if (pending && !isDeepStrictEqual(pending, native)) throw new Error('Different native Matrix source')
+      const head = events.find(event => event.surfaceOp !== undefined)
+      const deferred = !existing && (pending !== undefined || head?.type !== 'system/message')
+      let row
+      if (existing) row = existing
+      else if (pending) {
+        row = events.findLast(event => event.type === 'agent/inbox/spliced' &&
+          event.data.inserted.some(message => message.id === native.id))
+        if (!row) throw new Error('Native Matrix source is not durably queued')
+      } else if (head?.type === 'system/message') {
+        row = agent.session.append([['user/message', native, { surfaceOp: 'append' }]])
+      } else {
+        // DSH writes the protected system head at the first step. A surface
+        // node appended before it makes the stored v4 log unreadable on the
+        // next message, so keep the source in the inbox until that head exists.
+        agent.inject(native)
+        row = agent.session.snapshotEvents().at(-1)
+        if (row?.type !== 'agent/inbox/spliced' || row.data.target !== 'next-step' ||
+            !row.data.inserted.some(message => message.id === native.id)) {
+          throw new Error('Native Matrix source was not queued after the protected head')
+        }
+      }
+      if (deferred) {
+        await checkpointInput(agent.session, row, {
+          id: native.id, eventId: source.event_id, roomId: source.room_id, workspace: process.env.HOME,
+          flush: async session => { await sessions.flush(session) },
+        })
+        ctx.on('session/event', (session, event) => {
+          if (session !== agent.session || event.type !== 'user/message' || event.data.id !== native.id) return
+          sourceCommit = isDeepStrictEqual(event.data, native)
+            ? Promise.resolve().then(async () => {
+              await sessions.flush(agent.session)
+              await commitMatrixSource(agent.session, event, ctx.get('sessionPersistence'), sourceKey, source, rpc)
+            })
+            : Promise.reject(new Error('Different native Matrix source'))
+          sourceCommit.catch(() => {})
+          return sourceCommit
+        })
+      } else {
+        await checkpointInput(agent.session, row, {
+          id: native.id, eventId: source.event_id, roomId: source.room_id, workspace: process.env.HOME,
+          flush: async session => {
+            await sessions.flush(session)
+            await commitMatrixSource(session, row, ctx.get('sessionPersistence'), sourceKey, source, rpc)
+          },
+        })
+      }
       if (process.env.TEAMHARNESS_DSH_ATTACH_ONLY === 'true') {
         await trace.close()
         io.stdout.write('attached\n')
@@ -246,11 +288,11 @@ async function run(ctx, config, io, bridge) {
       sourceEventIds: JSON.parse(process.env.TEAMHARNESS_SESSION_SOURCE_EVENT_IDS || '[]'),
     }
     let receiptCheckpoint = Promise.resolve()
-    if (identity) installExecutionGuard(ctx, agent, identity, () => receiptCheckpoint, rpc,
+    if (identity) installExecutionGuard(ctx, agent, identity, () => Promise.all([receiptCheckpoint, sourceCommit]), rpc,
       execution => Boolean(publicTask?.nativeExecute) && ctx.get('tools').get(execution.name, agent)?.execute === publicTask.nativeExecute,
       execution => isManagedMcpTool(ctx.get('tools').get(execution.name, agent)),
       validateJsonSchemaValue)
-    else ctx.on('agent/request', async (_request, next) => { await receiptCheckpoint; return next() })
+    else ctx.on('agent/request', async (_request, next) => { await Promise.all([receiptCheckpoint, sourceCommit]); return next() })
     ctx.on('session/event', (session, event) => {
       if (session === agent.session && process.env.AGENTTEAMS_LOG_CAPTURED === '1') {
         const record = runtimeRecord(event)
