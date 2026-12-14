@@ -61,7 +61,10 @@ async function openAgent(ctx, sessionId, resume, selection, publicTask) {
   if (persistence === undefined) {
     throw new Error('agentteams-headless-runner: sessionPersistence is required')
   }
-  const header = (await persistence.list()).find(header => header.id === sessionId)
+  // DSH 0.3.0 lists SessionPersistenceSnapshot values; older releases listed
+  // the bare headers. Accept both so an existing session is actually resumed.
+  const listed = (await persistence.list()).find(snapshot => (snapshot.header ?? snapshot).id === sessionId)
+  const header = listed?.header ?? listed
   const cwd = publicTask?.context.execution ? publicTask.context.context.outputDirectory : process.cwd()
   const persisted = Boolean(header)
   if (persisted && header.cwd !== cwd) {
