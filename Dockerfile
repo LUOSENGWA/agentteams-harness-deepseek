@@ -18,6 +18,7 @@ ARG DSH_VERSION=0.3.0-rc.2
 ARG NODE_MIN_VERSION=24.22.1
 ARG PNPM_STORE_DIR=/opt/agentteams/pnpm-store
 ARG PNPM_MINIMUM_RELEASE_AGE=0
+ARG ADAPTER_PACK_DIR=/opt/agentteams/adapter-pack
 # Reject a stale/floating Node or a non-24 major, and enforce the 2026-10-21 floor.
 # The base tag is floating; use docker build --pull to refresh it.
 RUN node -e 'const requiredMajor=24; const [a,b,c]=process.versions.node.split(".").map(Number); const [x,y,z]=process.argv[1].split(".").map(Number); if (a!==requiredMajor || a<x || (a===x&&b<y) || (a===x&&b===y&&c<z)) { console.error(`Node ${process.versions.node} is not Node ${requiredMajor}.x >= ${process.argv[1]}`); process.exit(1) }' "${NODE_MIN_VERSION}"
@@ -69,12 +70,18 @@ COPY plugins/teamharness/adapters/deepseek-harness/ /opt/agentteams/plugins/team
 # profile pnpm-workspace.yaml is the effective config source and is copied to
 # workers by the entrypoint; minimumReleaseAge is pinned because the worker
 # network namespace has no registry route and pnpm 11 defaults it to 1440m.
-RUN mkdir -p /opt/agentteams/dsh-template/profiles/headless "$PNPM_STORE_DIR" /tmp/adapter-pack \
+#
+# Keep the adapter tarball at a stable path inside the image instead of deleting
+# it: the template profile records that path in package.json, and deleting the
+# tarball makes every later whole-tree re-resolution fail with ENOENT.
+RUN mkdir -p /opt/agentteams/dsh-template/profiles/headless "$PNPM_STORE_DIR" "${ADAPTER_PACK_DIR}" \
     && printf 'packages:\n  - "."\nnodeLinker: hoisted\nautoInstallPeers: false\nstoreDir: %s\nminimumReleaseAge: %s\n' "$PNPM_STORE_DIR" "$PNPM_MINIMUM_RELEASE_AGE" > /opt/agentteams/dsh-template/profiles/headless/pnpm-workspace.yaml \
-    && DSH_HOME=/opt/agentteams/dsh-template pnpm --dir /opt/agentteams/plugins/teamharness/adapters/deepseek-harness pack --pack-destination /tmp/adapter-pack \
-    && DSH_HOME=/opt/agentteams/dsh-template dsh plugin --profile headless add /tmp/adapter-pack/*.tgz \
+    && DSH_HOME=/opt/agentteams/dsh-template pnpm --dir /opt/agentteams/plugins/teamharness/adapters/deepseek-harness pack --pack-destination "${ADAPTER_PACK_DIR}" \
+    && DSH_HOME=/opt/agentteams/dsh-template dsh plugin --profile headless add "${ADAPTER_PACK_DIR}"/*.tgz \
     && cmp /opt/agentteams/plugins/teamharness/adapters/deepseek-harness/managed-native.js /opt/agentteams/dsh-template/profiles/headless/node_modules/agentteams-teamharness-dsh/managed-native.js \
-    && rm -rf /tmp/adapter-pack
+    && grep -q "storeDir: ${PNPM_STORE_DIR}" /opt/agentteams/dsh-template/profiles/headless/pnpm-workspace.yaml \
+    && grep -q "file:${ADAPTER_PACK_DIR}/" /opt/agentteams/dsh-template/profiles/headless/package.json \
+    && grep -q "${PNPM_STORE_DIR}/v11" /opt/agentteams/dsh-template/profiles/headless/node_modules/.modules.yaml
 
 COPY scripts/deepseek-harness-worker-entrypoint.sh /opt/agentteams/scripts/deepseek-harness-worker-entrypoint.sh
 COPY scripts/agent-tools-path.sh /etc/profile.d/agent-tools-path.sh
