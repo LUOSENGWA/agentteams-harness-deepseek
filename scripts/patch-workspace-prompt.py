@@ -16,10 +16,25 @@ if source.count(boundary) != 1:
 
 inject = boundary + """
 \tconst workspacePrompt = globalThis[Symbol.for("agentteams.workspace-prompt")];
-\tif (workspacePrompt !== undefined && Array.isArray(body.messages)) {
+\tif (workspacePrompt !== undefined) {
 \t\tconst slot = "[AgentTeams workspace prompt slot]";
-\t\tbody.messages = body.messages.map(message => message.role === "system" && typeof message.content === "string"
-\t\t\t? { ...message, content: message.content.replace(slot, () => workspacePrompt) } : message);
+\t\tif (typeof body.system === "string") {
+\t\t\tbody.system = body.system.replaceAll(slot, () => workspacePrompt);
+\t\t}
+\t\tif (Array.isArray(body.messages)) {
+\t\t\tbody.messages = body.messages.map(message => {
+\t\t\t\tif (message.role !== "system") return message;
+\t\t\t\tif (typeof message.content === "string") {
+\t\t\t\t\treturn { ...message, content: message.content.replaceAll(slot, () => workspacePrompt) };
+\t\t\t\t}
+\t\t\t\tif (Array.isArray(message.content)) {
+\t\t\t\t\treturn { ...message, content: message.content.map(block =>
+\t\t\t\t\t\tblock && block.type === "text" && typeof block.text === "string"
+\t\t\t\t\t\t\t? { ...block, text: block.text.replaceAll(slot, () => workspacePrompt) } : block) };
+\t\t\t\t}
+\t\t\t\treturn message;
+\t\t\t});
+\t\t}
 \t}
 """
 source = source.replace(boundary, inject, 1)
