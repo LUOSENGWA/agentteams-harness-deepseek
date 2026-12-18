@@ -60,6 +60,16 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
   // The SDK schema is part of the installed tool definition. A rejected
   // argument never reaches the tool body or opens an operation to reconcile.
   const rejectedArguments = execution => {
+    // Resolve in the caller's scope before reserving a durable operation.
+    // Never dispatch a guessed alias or infer non-execution from error text.
+    if (tools?.resolveExecution && !execution.signal?.aborted &&
+        !tools.resolveExecution(execution.name, agent, execution.parent !== undefined)) {
+      const matches = tools.schemas(agent).map(tool => tool.name)
+        .filter(name => name.endsWith('__' + execution.name))
+      const hint = matches.length === 1 ? ' Check the registered name ' + matches[0] + '.' : ' Check the available tool names.'
+      const message = 'Unknown tool ' + execution.name + '. Nothing executed.' + hint
+      return { isError: true, error: { message }, content: [{ type: 'text', text: message }] }
+    }
     const schema = tools?.get(execution.name, agent)?.parameters
     if (!validateArguments || !schema || execution.signal?.aborted) return
     let violations
