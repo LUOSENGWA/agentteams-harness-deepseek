@@ -143,6 +143,44 @@ test('a returned read failure is recorded and can be followed by another native 
   assert.equal(receipts[0].isError, true)
 })
 
+test('an unavailable native send_message target settles and admits the next model step', async () => {
+  const handlers = {}, receipts = [], agent = {}, native = {}
+  installExecutionGuard({ on: (name, handler) => { handlers[name] = handler },
+    get: () => ({ get: name => name === 'send_message' ? native : undefined }) },
+    agent, { event_key: 'source' }, async () => {}, (action, fields) => {
+      if (action === 'matrix.message.current') return {}
+      if (action.endsWith('begin_tools')) return fields.calls[0].id
+      if (action.endsWith('finish_tools')) receipts.push(fields.results[0])
+    })
+  const failure = { isError: true, content: [{ type: 'text', text: 'Error: subagent "x" is unavailable' }],
+    error: { message: 'subagent "x" is unavailable', info: { name: 'SubagentError', code: 'NOT_RESUMABLE' } } }
+  assert.equal(await handlers['tools/execute']({ agent, callId: 'unavailable', name: 'send_message', arguments: {} },
+    async () => failure), failure)
+  assert.deepEqual(receipts, [{ id: 'unavailable', content: failure.content, isError: true, status: 'error' }])
+  assert.equal(await handlers['agent/request']({}, async () => 'next'), 'next')
+})
+
+test('other native send_message failures remain fenced', async () => {
+  const handlers = {}, receipts = [], agent = {}, native = {}
+  let pending = false
+  installExecutionGuard({ on: (name, handler) => { handlers[name] = handler },
+    get: () => ({ get: name => name === 'send_message' ? native : undefined }) },
+    agent, { event_key: 'source' }, async () => {}, (action, fields) => {
+      if (action === 'matrix.message.current') {
+        if (pending) throw new Error('unconfirmed operation')
+        return {}
+      }
+      if (action.endsWith('begin_tools')) { pending = true; return fields.calls[0].id }
+      if (action.endsWith('finish_tools')) receipts.push(fields.results[0])
+    })
+  const failure = { isError: true, content: [{ type: 'text', text: 'Error: subagent is draining' }],
+    error: { message: 'subagent is draining', info: { name: 'SubagentError', code: 'DRAINING' } } }
+  assert.equal(await handlers['tools/execute']({ agent, callId: 'draining', name: 'send_message', arguments: {} },
+    async () => failure), failure)
+  assert.equal(receipts.length, 0)
+  await assert.rejects(handlers['agent/request']({}, async () => assert.fail('must not infer')), /unconfirmed operation/)
+})
+
 test('native image read failures settle without blocking alternatives or treating foreign tools as reads', async () => {
   for (const identity of [{event_key:'source'}, {task_id:'task',team_id:'team'}]) {
     const handlers = {}, receipts = [], agent = {}, native = {}
