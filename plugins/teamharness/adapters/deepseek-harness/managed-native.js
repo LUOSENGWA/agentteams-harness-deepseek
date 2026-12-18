@@ -59,12 +59,20 @@ export function installExecutionGuard(ctx, agent, identity, beforeRequest, rpc =
     && result.error?.info?.name === 'FsError'
   // The SDK schema is part of the installed tool definition. A rejected
   // argument never reaches the tool body or opens an operation to reconcile.
+  // DSH 0.3.0 captures the resolved definition on the execution; a call the
+  // current root or model step does not offer has no definition. Fall back to
+  // the public registry lookup only when no model step is involved.
+  const unavailableTool = execution => {
+    if (!tools?.get || execution.signal?.aborted) return false
+    if (execution.definition !== undefined) return false
+    if (execution.toolStep !== undefined) return true
+    return tools.get(execution.name, agent) === undefined
+  }
   const rejectedArguments = execution => {
     // Resolve in the caller's scope before reserving a durable operation.
     // Never dispatch a guessed alias or infer non-execution from error text.
-    if (tools?.resolveExecution && !execution.signal?.aborted &&
-        !tools.resolveExecution(execution.name, agent, execution.parent !== undefined)) {
-      const matches = tools.schemas(agent).map(tool => tool.name)
+    if (unavailableTool(execution)) {
+      const matches = tools.getAll(agent).map(tool => tool.name)
         .filter(name => name.endsWith('__' + execution.name))
       const hint = matches.length === 1 ? ' Check the registered name ' + matches[0] + '.' : ' Check the available tool names.'
       const message = 'Unknown tool ' + execution.name + '. Nothing executed.' + hint

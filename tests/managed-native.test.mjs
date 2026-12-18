@@ -159,7 +159,7 @@ test('native image read failures settle without blocking alternatives or treatin
     assert.equal(receipts.length,1)
     assert.equal(receipts[0].status,'error')
     assert.equal(receipts[0].effect,undefined)
-    await handlers['tools/execute']({agent,callId:'alternative',name:'browser-check',arguments:{}},async()=>({content:[]}))
+    await handlers['tools/execute']({agent,callId:'alternative',name:'browser-check',arguments:{},definition:{}},async()=>({content:[]}))
     assert.equal(receipts.length,2)
     definition = {}
     await call('foreign')
@@ -309,6 +309,48 @@ test('registered tool schemas reject invalid input without reserving or effectin
   await invoke('edit-local',{path:'/tmp/already-valid'})
   assert.deepEqual(executed,['edit-local'])
   assert.deepEqual(actions,['matrix.message.begin_tools','matrix.message.finish_tools'])
+})
+
+test('DSH 0.3.0 execution definitions reject unavailable tools before reserving or executing them', async () => {
+  const handlers = {}, actions = [], executed = [], agent = {}
+  const write = { name: 'write', parameters: {} }
+  const canonicalTask = { name: 'mcp__teamharness__task', parameters: {} }
+  const tools = {
+    get: name => name === 'write' ? write : undefined,
+    getAll: () => [write, canonicalTask],
+  }
+  installExecutionGuard({ on: (name, handler) => { handlers[name] = handler }, get: () => tools },
+    agent, { event_key: 'source' }, async () => {}, (action, fields) => {
+      actions.push(action)
+      if (action.endsWith('begin_tools')) return fields.calls[0].id
+      if (action.endsWith('finish_tools')) assert.equal(fields.operation_id, fields.results[0].id)
+    })
+  const invoke = (callId, name, extra = {}) => handlers['tools/execute'](
+    { agent, callId, name, arguments: {}, ...extra },
+    async () => {
+      executed.push(callId)
+      return { content: [] }
+    })
+
+  const missing = await invoke('missing', 'task')
+  assert.equal(missing.isError, true)
+  assert.equal(missing.error.message,
+    'Unknown tool task. Nothing executed. Check the registered name mcp__teamharness__task.')
+  assert.deepEqual(actions, [])
+  assert.deepEqual(executed, [])
+
+  const undeclared = await invoke('undeclared', 'write', { toolStep: {} })
+  assert.equal(undeclared.isError, true)
+  assert.equal(undeclared.error.message,
+    'Unknown tool write. Nothing executed. Check the available tool names.')
+  assert.deepEqual(actions, [])
+  assert.deepEqual(executed, [])
+
+  assert.deepEqual(await invoke('declared', 'write', { definition: write }), { content: [] })
+  assert.deepEqual(await invoke('visible', 'write'), { content: [] })
+  assert.deepEqual(actions, ['matrix.message.begin_tools', 'matrix.message.finish_tools',
+    'matrix.message.begin_tools', 'matrix.message.finish_tools'])
+  assert.deepEqual(executed, ['declared', 'visible'])
 })
 
 test('async recovery never starts a tool before admission or continues after a lost receipt', async () => {
