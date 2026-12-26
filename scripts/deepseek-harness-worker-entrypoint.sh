@@ -158,6 +158,23 @@ else
     mc mirror "${REMOTE_WORKER}/.dsh/sessions/" "${DSH_HOME}/sessions/" --overwrite >/dev/null 2>&1 || true
 fi
 
+# T-54 FileSync equivalent: worker workspace -> S3 (local authoritative) and
+# governance files (SOUL/AGENTS/HEARTBEAT) S3 -> workspace when missing.
+# Best-effort; the MCP filesync tool stays the on-demand path for shared/.
+if [ "${AGENTTEAMS_DSH_FILESYNC:-true}" != "false" ] && [ -n "${AGENTTEAMS_STORAGE_PREFIX:-}" ]; then
+    (
+        while true; do
+            mc mirror --overwrite --quiet "${TEAMHARNESS_WORKSPACE}/" "${REMOTE_WORKER}/workspace/" >/dev/null 2>&1 || true
+            for governance_file in SOUL.md AGENTS.md HEARTBEAT.md; do
+                if [ ! -f "${TEAMHARNESS_WORKSPACE}/${governance_file}" ]; then
+                    mc cp --quiet "${REMOTE_WORKER}/${governance_file}" "${TEAMHARNESS_WORKSPACE}/${governance_file}" >/dev/null 2>&1 || true
+                fi
+            done
+            sleep "${AGENTTEAMS_DSH_FILESYNC_INTERVAL_SEC:-5}"
+        done
+    ) &
+fi
+
 agentteams-dsh --dump-config >/dev/null
 log "DeepSeek Harness profile ready; starting Matrix channel loop"
 export PYTHONPATH="/opt/agentteams/scripts/lib${PYTHONPATH:+:${PYTHONPATH}}"
