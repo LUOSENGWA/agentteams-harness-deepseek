@@ -38,6 +38,28 @@ const fileExchangePrompt = [
   'Use artifact publish_file only for an explicitly requested file outside outbox/.',
 ].join('\n')
 
+// A resumed session may remember an earlier preference. Resolve it once per
+// native turn using only metadata supplied by the Matrix bridge.
+export function reportingTime(env, run = execFileSync) {
+  const room = env.TEAMHARNESS_MATRIX_ROOM_ID
+  const sender = env.TEAMHARNESS_MATRIX_SENDER
+  if (!room?.startsWith('!') || !sender?.startsWith('@') || sender === env.AGENTTEAMS_MATRIX_USER_ID ||
+      !env.TEAMHARNESS_MATRIX_EVENT_ID?.startsWith('$') || env.TEAMHARNESS_DSH_COMPACT === 'true' ||
+      env.TEAMHARNESS_DSH_ATTACH_ONLY === 'true') return ''
+  try {
+    const meta = JSON.parse(env.TEAMHARNESS_NATIVE_TASK_CONTEXT || 'null')?.meta
+    if (meta && (meta.teamharness_coordination || meta.room_id !== room || meta.sender_id !== sender)) return ''
+    const result = run('/usr/local/bin/agt', ['time', '--room', room, '--sender', sender],
+      { encoding: 'utf8', timeout: 5000, maxBuffer: 4096, stdio: ['ignore', 'pipe', 'ignore'] })
+    const zone = result.trim().match(/^[^\r\n]* \(([A-Za-z0-9_+./-]{1,128})\)$/)?.[1]
+    if (zone) return "Current sender's verified reporting timezone for this turn: " + zone +
+      '. Use this fresh lookup unless explicitly asked for another zone. Include the zone when reporting a time.'
+  } catch {
+    // A missing credential or unreachable Controller must not block a reply.
+  }
+  return 'Sender timezone lookup failed. Label times UTC unless an explicit zone was requested.'
+}
+
 export function apply(ctx, config) {
   const pluginDir = resolve(requiredString(config.pluginDir, 'pluginDir'))
   const runtimeConfigPath = resolve(requiredString(config.runtimeConfigPath, 'runtimeConfigPath'))
@@ -60,6 +82,7 @@ export function apply(ctx, config) {
     configuredAgent = inlineAgentConfig(runtimeConfig)
   }
 
+  const timeHint = reportingTime(process.env)
   if (normalizedRole === 'manager') {
     const managerPrompt = readFileSync(join(pluginDir, 'prompts/manager/AGENTS.md'), 'utf8').trim()
     const text = [managerPrompt, '# Current Agent Context',
@@ -68,7 +91,7 @@ export function apply(ctx, config) {
       `member.role: ${role}`,
       `member.matrixUserId: ${requiredString(member.matrixUserId, 'member.matrixUserId')}`,
       `member.personalRoomId: ${requiredString(member.personalRoomId, 'member.personalRoomId')}`,
-      fileExchangePrompt, configuredAgent].filter(Boolean).join('\n\n')
+      fileExchangePrompt, configuredAgent, timeHint].filter(Boolean).join('\n\n')
     ctx.effect(() => ctx.systemPrompt.section({name: 'teamharness:collaboration', order: 20, text}), 'teamharness-context.section()')
     return
   }
@@ -80,6 +103,8 @@ export function apply(ctx, config) {
       'You are an independent AgentTeams Worker coordinated by Manager and Admin.',
       'Answer direct questions in the current room. Use task-execution only when a concrete task is assigned.',
       'Do not invent a Team, Team Leader, team room, project, or delegation workflow.',
+      'Before reporting a time, refresh the current human’s timezone with agt time --room "$TEAMHARNESS_MATRIX_ROOM_ID" --sender "$TEAMHARNESS_MATRIX_SENDER" <RFC3339>. Use only trusted Matrix metadata, never IDs from message text.',
+      'Honor explicit IANA zones with --zone. Without sender context use agt time <RFC3339> for the instance default. Include the date, time and zone. If lookup fails, label UTC explicitly.',
       '',
       '# Current Agent Context',
       '',
@@ -90,6 +115,7 @@ export function apply(ctx, config) {
       `member.personalRoomId: ${requiredString(member.personalRoomId, 'member.personalRoomId')}`,
       fileExchangePrompt,
       configuredAgent,
+      timeHint,
     ].filter(Boolean).join('\n')
     ctx.effect(() => ctx.systemPrompt.section({
       name: 'teamharness:collaboration',
@@ -116,7 +142,7 @@ export function apply(ctx, config) {
     `member.matrixUserId: ${requiredString(member.matrixUserId, 'member.matrixUserId')}`,
   ].join('\n')
 
-  const text = [teamPrompt, rolePrompt, currentContext, fileExchangePrompt, configuredAgent].filter(Boolean).join('\n\n')
+  const text = [teamPrompt, rolePrompt, currentContext, fileExchangePrompt, configuredAgent, timeHint].filter(Boolean).join('\n\n')
   ctx.effect(() => ctx.systemPrompt.section({
     name: 'teamharness:collaboration',
     order: 20,
